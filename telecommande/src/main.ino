@@ -44,7 +44,6 @@ bool noisettePrev[4] = {};
 unsigned long lastDebounce8 = 0;
 unsigned long lastDebounceNoisette[4] = {};
 unsigned long lastSendTime = 0;
-
 int16_t afficheurPrev = -1;
 
 bool debounceRising(uint8_t pin, bool &prev, unsigned long &lastTime, unsigned long now) {
@@ -139,6 +138,17 @@ void loop()
     // Bouton noisette i → retourne hw = 3-i
     if (debounceRising(noisettePins[i], noisettePrev[i], lastDebounceNoisette[i], now))
     {
+      if (i == 0) {
+        consigneAngle += 90.0; // Chaque clic tourne de 90° vers la droite
+        while (consigneAngle >= 180.0) consigneAngle -= 360.0;
+      } else if (i == 1) {
+        consigneAngle = 180.0;
+      } else if (i == 2) {
+        consigneAngle += 45.0; // Chaque clic tourne de 45° vers la droite
+        while (consigneAngle >= 180.0) consigneAngle -= 360.0;
+      }
+      message.z = (int16_t)consigneAngle;
+
       uint8_t hw = 3 - i;
       if (noisetteState[hw] == N_HOLDING)
       {
