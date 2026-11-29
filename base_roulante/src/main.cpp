@@ -59,9 +59,11 @@ static void setStepperTarget(FastAccelStepper *s, int speed)
 // On ne rattrape plus l'angle intégré par la télécommande : c'est lui qui
 // continuait de tourner ~2 s après le relâchement.
 #define CTRL_PERIOD    20      // ms (50 Hz)
-#define KR             80.0f   // (steps/s) par (°/s) d'erreur de vitesse
-#define KI             35.0f   // (steps/s) par (°/s)·s, annule l'erreur de vitesse
-#define KP_DEG         3.0f    // (°/s) demandés par degré d'erreur (boutons et maintien)
+// Gains par défaut, réglables en direct depuis recepteur_telemetrie
+#define KR             35.0f   // (steps/s) par (°/s) d'erreur de vitesse
+#define KI             20.0f   // (steps/s) par (°/s)·s, annule l'erreur de vitesse
+#define KP_DEG         5.0f    // (°/s) demandés par degré d'erreur (boutons et maintien)
+#define YAW_FILTRE     0.3f    // filtre passe-bas de la vitesse mesurée (1 = pas de filtre)
 #define MAX_RATE_DPS   90.0f   // vitesse maximale du joystick de rotation
 #define ROT_DEAD_ZONE  50
 #define ANGLE_DEADBAND 1.0f
@@ -260,6 +262,8 @@ void move(int A, int B, int R)
     setStepperTarget(stepper4,  v4);
 }
 
+static void onReglage(const esp_now_recv_info_t *info, const uint8_t *data, int len);
+
 void setup()
 {
   pinMode(LED_BUILTIN, OUTPUT);
@@ -345,35 +349,28 @@ void setup()
     peer.channel = 0;
     peer.encrypt = false;
     wifiOk = (esp_now_add_peer(&peer) == ESP_OK);
+    esp_now_register_recv_cb(onReglage);
   }
 #ifdef DEBUG_SERIAL
   Serial.println(wifiOk ? "ESP-NOW gyro : broadcast canal 1" : "ESP-NOW gyro : init KO");
 #endif
 }
 
-// Trame identique côté emetteur. Le TX2 de la base n'est pas câblé vers le
-// SuperMini, donc le gyro part en ESP-NOW directement depuis cette carte.
+// Télémétrie de l'asservissement en cap, envoyée en ESP-NOW broadcast
+// vers recepteur_telemetrie (structure identique des deux côtés).
 struct __attribute__((packed)) GyroWifi {
   uint16_t magic;
-  uint8_t version;
-  uint8_t flags;
-  uint32_t t_ms;
-  uint16_t fails;
   uint16_t seq;
-  float heading, roll, pitch;
-  float gx, gy, gz;
-  float ax, ay, az;
-  float mx, my, mz;
-  float qw, qx, qy, qz;
-  float lax, lay, laz;
-  float gvx, gvy, gvz;
-  float temp;
-  float consigne, cible, vitesse, yaw, rot;
-  uint8_t calib;
-  uint8_t pad[3];
+  float cap;      // cap mesuré (°)
+  float cible;    // cap visé (°)
+  float vitesse;  // vitesse de rotation demandée (°/s)
+  float gyro;     // vitesse de rotation mesurée (°/s)
+  float rot;      // commande moteurs (steps/s)
+  uint32_t paquets; // paquets télécommande reçus par la base
+  int16_t x, y;     // commande de translation (steps/s)
+  uint8_t etat;     // bit0 : lien télécommande OK, bit1 : BNO OK
+  uint8_t pad;
 };
-static_assert(sizeof(GyroWifi) <= 250, "paquet ESP-NOW trop grand");
-static_assert(offsetof(GyroWifi, heading) % 4 == 0, "float mal aligne");
 
 static float wrap180(float a)
 {
@@ -383,6 +380,7 @@ static float wrap180(float a)
 }
 
 static uint16_t wifiSeq = 0;
+static uint32_t packetCount = 0;
 static float targetAngle = 0;
 static float cmdRate = 0;
 static float rateI = 0;
@@ -395,6 +393,45 @@ static bool manualRotationActive = false;
 static bool linkDown = true;
 static float lastCmdAngle = 0;
 static bool hasCommand = false;
+static float kp = KP_DEG, kr = KR, ki = KI;
+static bool asservOn = true;
+
+// Trame de réglage envoyée par recepteur_telemetrie (identique des deux côtés)
+struct __attribute__((packed)) Reglage {
+  uint16_t magic; // 0xC0DE
+  float kp, kr, ki;
+  uint8_t on;     // 0 : asservissement en cap coupé
+};
+
+// Consigne de cap envoyée par recepteur_telemetrie (essais de réglage)
+struct __attribute__((packed)) CibleWifi {
+  uint16_t magic; // 0xC1B1
+  float cible;
+};
+static volatile bool cibleRecue = false;
+static volatile float cibleWifi = 0;
+
+static void onReglage(const esp_now_recv_info_t *info, const uint8_t *data, int len)
+{
+  if (len == sizeof(CibleWifi))
+  {
+    CibleWifi c;
+    memcpy(&c, data, sizeof(c));
+    if (c.magic != 0xC1B1) return;
+    cibleWifi = c.cible;
+    cibleRecue = true;
+    return;
+  }
+  if (len != sizeof(Reglage)) return;
+  Reglage r;
+  memcpy(&r, data, sizeof(r));
+  if (r.magic != 0xC0DE) return;
+  kp = r.kp;
+  kr = r.kr;
+  ki = r.ki;
+  asservOn = r.on;
+}
+
 static int8_t gyroSign = 0; // +1 ou -1 une fois le sens du gyro calé sur le cap
 
 static void sendGyroWifi()
@@ -405,46 +442,19 @@ static void sendGyroWifi()
   if (now - lastSend < 50) return;
   lastSend = now;
 
-  GyroWifi g = {};
+  GyroWifi g;
   g.magic = 0xB055;
-  g.version = 1;
-  g.flags = 0;
-  if (imu.motionOk && now - imu.tMotion < 80) g.flags |= 0x01;
-  if (absoluteMove) g.flags |= 0x02;
-  if (holding) g.flags |= 0x04;
-  if (gyroSign != 0) g.flags |= 0x08;
-  g.t_ms = now;
-  g.fails = bnoFails;
   g.seq = wifiSeq++;
-  g.heading = wrap180(imu.heading);
-  g.roll = imu.roll;
-  g.pitch = imu.pitch;
-  g.gx = imu.gx;
-  g.gy = imu.gy;
-  g.gz = imu.gz;
-  g.ax = imu.ax;
-  g.ay = imu.ay;
-  g.az = imu.az;
-  g.mx = imu.mx;
-  g.my = imu.my;
-  g.mz = imu.mz;
-  g.qw = imu.qw;
-  g.qx = imu.qx;
-  g.qy = imu.qy;
-  g.qz = imu.qz;
-  g.lax = imu.lax;
-  g.lay = imu.lay;
-  g.laz = imu.laz;
-  g.gvx = imu.gvx;
-  g.gvy = imu.gvy;
-  g.gvz = imu.gvz;
-  g.temp = imu.temp;
-  g.consigne = (float)message.z;
+  g.cap = wrap180(imu.heading);
   g.cible = targetAngle;
   g.vitesse = lastDesired;
-  g.yaw = lastYaw;
+  g.gyro = lastYaw;
   g.rot = lastRot;
-  g.calib = imu.calib;
+  g.paquets = packetCount;
+  g.x = cmdX;
+  g.y = cmdY;
+  g.etat = (linkDown ? 0 : 1) | (bnoOk ? 2 : 0);
+  g.pad = 0;
   uint8_t broadcast[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
   esp_now_send(broadcast, (uint8_t *)&g, sizeof(g));
 }
@@ -470,7 +480,7 @@ static float yawRate(float dt)
 
 static int headingCorrection(float dt)
 {
-  if (!imu.motionOk || millis() - imu.tMotion > 80)
+  if (!asservOn || !imu.motionOk || millis() - imu.tMotion > 80)
   {
     lastDesired = 0;
     lastYaw = 0;
@@ -479,7 +489,9 @@ static int headingCorrection(float dt)
     return 0;
   }
 
-  float yaw = yawRate(dt);
+  static float yawF = 0;
+  yawF += YAW_FILTRE * (yawRate(dt) - yawF);
+  float yaw = yawF;
   float desired = 0;
 
   if (manualRotationActive)
@@ -490,7 +502,7 @@ static int headingCorrection(float dt)
   {
     float err = wrap180(targetAngle - imu.heading);
     if (fabsf(err) <= ANGLE_DEADBAND) err = 0;
-    desired = constrain(KP_DEG * err, -MAX_RATE_DPS, MAX_RATE_DPS);
+    desired = constrain(kp * err, -MAX_RATE_DPS, MAX_RATE_DPS);
     if (absoluteMove && fabsf(err) < ANGLE_DEADBAND && fabsf(yaw) < 4.0f)
     {
       absoluteMove = false;
@@ -506,10 +518,17 @@ static int headingCorrection(float dt)
 
   if (fabsf(desired) < 1.0f) rateI = 0;
   float rateErr = desired - yaw;
-  float r = KR * rateErr + KI * rateI;
+  float r = kr * rateErr + ki * rateI;
   if (fabsf(desired) >= 1.0f && fabsf(r) < MAX_ROT)
     rateI = constrain(rateI + rateErr * dt, -40.0f, 40.0f);
-  r = constrain(KR * rateErr + KI * rateI, -(float)MAX_ROT, (float)MAX_ROT);
+  r = constrain(kr * rateErr + ki * rateI, -(float)MAX_ROT, (float)MAX_ROT);
+
+  // Cap tenu dans la zone morte : on ne corrige pas le bruit du gyro
+  if (!manualRotationActive && !absoluteMove && desired == 0 && fabsf(yaw) < 5.0f)
+  {
+    r = 0;
+    rateI = 0;
+  }
 
   lastDesired = desired;
   lastYaw = yaw;
@@ -531,16 +550,18 @@ static void onCommandPacket()
 {
   float zBefore = lastCmdAngle;
   bool first = !hasCommand;
-  while (transfer.available())
+  // loop() a déjà appelé transfer.available() : le premier paquet est prêt.
+  do
   {
     lastPacketTime = millis();
+    packetCount++;
     uint16_t recSize = 0;
     transfer.rxObj(message, recSize);
     cmdX = map(message.x, 0, 1023, -MAX_SPEED, MAX_SPEED);
     cmdY = map(message.y, 0, 1023, -MAX_SPEED, MAX_SPEED);
     if (abs(cmdX) <= DEAD_ZONE) cmdX = 0;
     if (abs(cmdY) <= DEAD_ZONE) cmdY = 0;
-  }
+  } while (transfer.available());
 
   bool rotationActive = abs(message.rotation) > ROT_DEAD_ZONE;
   if (rotationActive)
@@ -600,6 +621,16 @@ void loop()
   }
 
   if (transfer.available()) onCommandPacket();
+
+  if (cibleRecue)
+  {
+    cibleRecue = false;
+    targetAngle = wrap180(cibleWifi);
+    absoluteMove = true;
+    holding = false;
+    cmdRate = 0;
+    rateI = 0;
+  }
 
   if (millis() - lastPacketTime > WATCHDOG_TIMEOUT)
   {
