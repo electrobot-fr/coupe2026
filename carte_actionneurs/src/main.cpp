@@ -14,8 +14,10 @@ struct __attribute__((packed)) STRUCT
   int16_t x;
   int16_t y;
   int16_t z;
+  int16_t rotation;
   uint16_t compteur[32]; 
 } message;
+static_assert(sizeof(message) == 72, "STRUCT doit correspondre au paquet de la telecommande");
 
 SerialTransfer transfer;
 

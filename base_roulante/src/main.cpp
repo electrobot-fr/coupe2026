@@ -1,7 +1,11 @@
 #include <FastAccelStepper.h>
 #include <SerialTransfer.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <stddef.h>
 
-#define DEBUG_SERIAL // décommenter pour afficher le debug série
+// #define DEBUG_SERIAL // Activer uniquement pour diagnostiquer en série.
 
 #define LED_BUILTIN 2
 #define MAX_SPEED 3000
@@ -44,50 +48,33 @@ static void setStepperTarget(FastAccelStepper *s, int speed)
 #define BNO_PIN_B 21 // J1.4 (OLED_SDA)
 
 #define REG_OPR_MODE 0x3D
-#define REG_EULER    0x1A
+#define REG_MOTION   0x08 // accel + magnéto + gyro + euler (24 octets)
+#define REG_EXTRA    0x20 // quaternion + accel linéaire + gravité + temp + calib (22 octets)
+#define LEN_MOTION   24
+#define LEN_EXTRA    22
 #define MODE_IMU     0x08 // gyro + accéléro, sans magnéto : cap 0 = orientation au démarrage
 
-// Asservissement en cap
-#define CTRL_PERIOD  20     // ms (50 Hz)
-#define KP           120.0f  // (steps/s) par degré d'erreur
-#define KD           4.0f   // (steps/s) par degré/s
-#define ANGLE_DEADBAND 1.0f // degrés : pas de correction en dessous
-#define MAX_ROT      MAX_SPEED
-#define ROT_SIGN     -1     // inverser (-1) si le robot s'éloigne de la consigne
+// Asservissement en cap.
+// Le joystick commande une vitesse de rotation, fermée sur le gyro.
+// On ne rattrape plus l'angle intégré par la télécommande : c'est lui qui
+// continuait de tourner ~2 s après le relâchement.
+#define CTRL_PERIOD    20      // ms (50 Hz)
+#define KR             80.0f   // (steps/s) par (°/s) d'erreur de vitesse
+#define KI             35.0f   // (steps/s) par (°/s)·s, annule l'erreur de vitesse
+#define KP_DEG         3.0f    // (°/s) demandés par degré d'erreur (boutons et maintien)
+#define MAX_RATE_DPS   90.0f   // vitesse maximale du joystick de rotation
+#define ROT_DEAD_ZONE  50
+#define ANGLE_DEADBAND 1.0f
+#define JUMP_DEG       30.0f   // un changement supérieur correspond à un bouton
+#define MAX_ROT        MAX_SPEED
+#define ROT_SIGN       -1      // inverser (-1) si le robot s'éloigne de la consigne
 
 unsigned long lastCtrlTime = 0;
 bool bnoOk = false;
+static bool wifiOk = false;
 int cmdX = 0, cmdY = 0;
-float lastError = 0;
 
-bool readRegs(uint8_t reg, uint8_t len, uint8_t *out)
-{
-  while (Serial1.available()) Serial1.read();
-  uint8_t cmd[] = {0xAA, 0x01, reg, len};
-  Serial1.write(cmd, 4);
-
-  uint32_t t0 = millis();
-  while (Serial1.available() < 2)
-  {
-    if (millis() - t0 > 100) return false;
-  }
-  uint8_t hdr = Serial1.read();
-  uint8_t n = Serial1.read();
-  if (hdr != 0xBB) return false;
-
-  t0 = millis();
-  for (uint8_t i = 0; i < n; i++)
-  {
-    while (!Serial1.available())
-    {
-      if (millis() - t0 > 100) return false;
-    }
-    out[i] = Serial1.read();
-  }
-  return true;
-}
-
-bool writeReg(uint8_t reg, uint8_t val)
+bool writeReg(uint8_t reg, uint8_t val, uint32_t timeoutMs)
 {
   while (Serial1.available()) Serial1.read();
   uint8_t cmd[] = {0xAA, 0x00, reg, 0x01, val};
@@ -96,11 +83,140 @@ bool writeReg(uint8_t reg, uint8_t val)
   uint32_t t0 = millis();
   while (Serial1.available() < 2)
   {
-    if (millis() - t0 > 100) return false;
+    if (millis() - t0 > timeoutMs) return false;
   }
   uint8_t hdr = Serial1.read();
   uint8_t status = Serial1.read();
   return (hdr == 0xEE && status == 0x01);
+}
+
+struct ImuData {
+  float heading, roll, pitch;
+  float gx, gy, gz;
+  float ax, ay, az;
+  float mx, my, mz;
+  float qw, qx, qy, qz;
+  float lax, lay, laz;
+  float gvx, gvy, gvz;
+  float temp;
+  uint8_t calib;
+  uint32_t tMotion;
+  bool motionOk;
+  bool extOk;
+} imu;
+
+static bool bnoWaiting = false;
+static uint8_t bnoExpect = 0;
+static uint8_t bnoGot = 0;
+static uint8_t bnoBuf[LEN_MOTION + 2];
+static uint8_t bnoReqReg = REG_MOTION;
+static uint32_t bnoReqMs = 0;
+static uint8_t bnoCycle = 0;
+static uint16_t bnoFails = 0;
+static uint32_t bnoReinitMs = 0;
+
+static int16_t s16le(const uint8_t *p)
+{
+  return (int16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+
+static void decodeMotion(const uint8_t *p)
+{
+  imu.ax = s16le(p + 0) / 100.0f;
+  imu.ay = s16le(p + 2) / 100.0f;
+  imu.az = s16le(p + 4) / 100.0f;
+  imu.mx = s16le(p + 6) / 16.0f;
+  imu.my = s16le(p + 8) / 16.0f;
+  imu.mz = s16le(p + 10) / 16.0f;
+  imu.gx = s16le(p + 12) / 16.0f;
+  imu.gy = s16le(p + 14) / 16.0f;
+  imu.gz = s16le(p + 16) / 16.0f;
+  imu.heading = s16le(p + 18) / 16.0f;
+  imu.roll = s16le(p + 20) / 16.0f;
+  imu.pitch = s16le(p + 22) / 16.0f;
+  imu.tMotion = millis();
+  imu.motionOk = true;
+  digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN));
+}
+
+static void decodeExtra(const uint8_t *p)
+{
+  imu.qw = s16le(p + 0) / 16384.0f;
+  imu.qx = s16le(p + 2) / 16384.0f;
+  imu.qy = s16le(p + 4) / 16384.0f;
+  imu.qz = s16le(p + 6) / 16384.0f;
+  imu.lax = s16le(p + 8) / 100.0f;
+  imu.lay = s16le(p + 10) / 100.0f;
+  imu.laz = s16le(p + 12) / 100.0f;
+  imu.gvx = s16le(p + 14) / 100.0f;
+  imu.gvy = s16le(p + 16) / 100.0f;
+  imu.gvz = s16le(p + 18) / 100.0f;
+  imu.temp = (int8_t)p[20];
+  imu.calib = p[21];
+  imu.extOk = true;
+}
+
+static void bnoRequest()
+{
+  if (bnoWaiting || !bnoOk) return;
+  while (Serial1.available()) Serial1.read();
+  bool extra = (bnoCycle % 10) == 9;
+  bnoCycle++;
+  bnoReqReg = extra ? REG_EXTRA : REG_MOTION;
+  uint8_t len = extra ? LEN_EXTRA : LEN_MOTION;
+  uint8_t cmd[] = {0xAA, 0x01, bnoReqReg, len};
+  Serial1.write(cmd, 4);
+  bnoWaiting = true;
+  bnoGot = 0;
+  bnoExpect = 0;
+  bnoReqMs = millis();
+}
+
+// La lecture UART ne bloque plus la boucle : une trame ratée ne fige plus les moteurs.
+static void bnoPoll()
+{
+  if (!bnoWaiting) return;
+  while (Serial1.available())
+  {
+    uint8_t b = Serial1.read();
+    if (bnoGot == 0)
+    {
+      if (b == 0xBB || b == 0xEE) bnoBuf[bnoGot++] = b;
+      continue;
+    }
+    if (bnoGot == 1)
+    {
+      bnoBuf[bnoGot++] = b;
+      if (bnoBuf[0] == 0xEE)
+      {
+        bnoWaiting = false;
+        bnoFails++;
+        return;
+      }
+      bnoExpect = b;
+      if (bnoExpect == 0 || bnoExpect > LEN_MOTION)
+      {
+        bnoWaiting = false;
+        bnoFails++;
+        return;
+      }
+      continue;
+    }
+    if (bnoGot < sizeof(bnoBuf)) bnoBuf[bnoGot++] = b;
+    if (bnoGot >= 2 + bnoExpect)
+    {
+      bnoWaiting = false;
+      if (bnoReqReg == REG_MOTION && bnoExpect == LEN_MOTION) decodeMotion(bnoBuf + 2);
+      else if (bnoReqReg == REG_EXTRA && bnoExpect == LEN_EXTRA) decodeExtra(bnoBuf + 2);
+      else bnoFails++;
+      return;
+    }
+  }
+  if (millis() - bnoReqMs > 12)
+  {
+    bnoWaiting = false;
+    bnoFails++;
+  }
 }
 
 struct __attribute__((packed)) STRUCT
@@ -108,8 +224,10 @@ struct __attribute__((packed)) STRUCT
   int16_t x;
   int16_t y;
   int16_t z; // consigne d'angle absolue (degrés), envoyée par la télécommande
+  int16_t rotation;
   uint16_t compteur[32]; 
 } message;
+static_assert(sizeof(message) == 72, "STRUCT doit correspondre au paquet de la telecommande");
 
 void move(int A, int B, int R)
 {
@@ -196,13 +314,13 @@ void setup()
 
   // Essai RX=18/TX=21, puis inversé si pas de réponse
   Serial1.begin(115200, SERIAL_8N1, BNO_PIN_A, BNO_PIN_B);
-  bool ok = writeReg(REG_OPR_MODE, MODE_IMU);
+  bool ok = writeReg(REG_OPR_MODE, MODE_IMU, 100);
   int rxPin = BNO_PIN_A, txPin = BNO_PIN_B;
   if (!ok)
   {
     Serial1.end();
     Serial1.begin(115200, SERIAL_8N1, BNO_PIN_B, BNO_PIN_A);
-    ok = writeReg(REG_OPR_MODE, MODE_IMU);
+    ok = writeReg(REG_OPR_MODE, MODE_IMU, 100);
     rxPin = BNO_PIN_B;
     txPin = BNO_PIN_A;
   }
@@ -215,9 +333,48 @@ void setup()
   Serial.println("En attente des paquets de la telecommande...");
 #endif
   delay(30);
+
+  WiFi.mode(WIFI_STA);
+  esp_wifi_set_ps(WIFI_PS_NONE);
+  if (esp_now_init() == ESP_OK)
+  {
+    esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
+    esp_now_peer_info_t peer = {};
+    uint8_t broadcast[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    memcpy(peer.peer_addr, broadcast, 6);
+    peer.channel = 0;
+    peer.encrypt = false;
+    wifiOk = (esp_now_add_peer(&peer) == ESP_OK);
+  }
+#ifdef DEBUG_SERIAL
+  Serial.println(wifiOk ? "ESP-NOW gyro : broadcast canal 1" : "ESP-NOW gyro : init KO");
+#endif
 }
 
-// Ramène un angle dans [-180, 180[
+// Trame identique côté emetteur. Le TX2 de la base n'est pas câblé vers le
+// SuperMini, donc le gyro part en ESP-NOW directement depuis cette carte.
+struct __attribute__((packed)) GyroWifi {
+  uint16_t magic;
+  uint8_t version;
+  uint8_t flags;
+  uint32_t t_ms;
+  uint16_t fails;
+  uint16_t seq;
+  float heading, roll, pitch;
+  float gx, gy, gz;
+  float ax, ay, az;
+  float mx, my, mz;
+  float qw, qx, qy, qz;
+  float lax, lay, laz;
+  float gvx, gvy, gvz;
+  float temp;
+  float consigne, cible, vitesse, yaw, rot;
+  uint8_t calib;
+  uint8_t pad[3];
+};
+static_assert(sizeof(GyroWifi) <= 250, "paquet ESP-NOW trop grand");
+static_assert(offsetof(GyroWifi, heading) % 4 == 0, "float mal aligne");
+
 static float wrap180(float a)
 {
   while (a >= 180.0f) a -= 360.0f;
@@ -225,56 +382,261 @@ static float wrap180(float a)
   return a;
 }
 
-// Correction de rotation (steps/s) pour tenir le cap consigne (degrés)
-static int headingCorrection(float consigne)
+static uint16_t wifiSeq = 0;
+static float targetAngle = 0;
+static float cmdRate = 0;
+static float rateI = 0;
+static float lastYaw = 0;
+static float lastDesired = 0;
+static float lastRot = 0;
+static bool absoluteMove = false;
+static bool holding = false;
+static bool manualRotationActive = false;
+static bool linkDown = true;
+static float lastCmdAngle = 0;
+static bool hasCommand = false;
+static int8_t gyroSign = 0; // +1 ou -1 une fois le sens du gyro calé sur le cap
+
+static void sendGyroWifi()
 {
-  uint8_t buf[2];
-  if (!bnoOk || !readRegs(REG_EULER, 2, buf))
-    return 0;
+  if (!wifiOk) return;
+  static uint32_t lastSend = 0;
+  uint32_t now = millis();
+  if (now - lastSend < 50) return;
+  lastSend = now;
 
-  float heading = (int16_t)(buf[0] | (buf[1] << 8)) / 16.0f;
-  float error = wrap180(consigne - heading);
-  float dError = wrap180(error - lastError) * 1000.0f / CTRL_PERIOD;
-  lastError = error;
-
-  float r = 0;
-  if (fabsf(error) > ANGLE_DEADBAND)
-    r = KP * error + KD * dError;
-  r = constrain(r, -MAX_ROT, MAX_ROT);
-
-#ifdef DEBUG_SERIAL
-  Serial.printf(">t:%lu\n>consigne:%.2f\n>mesure:%.2f\n>reponse:%d\n", millis(), consigne, wrap180(heading), ROT_SIGN * (int)r);
-#endif
-
-  // LED basculée à chaque cycle d'asserv : clignote à CTRL_PERIOD * 2
-  digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN));
-  return ROT_SIGN * (int)r;
+  GyroWifi g = {};
+  g.magic = 0xB055;
+  g.version = 1;
+  g.flags = 0;
+  if (imu.motionOk && now - imu.tMotion < 80) g.flags |= 0x01;
+  if (absoluteMove) g.flags |= 0x02;
+  if (holding) g.flags |= 0x04;
+  if (gyroSign != 0) g.flags |= 0x08;
+  g.t_ms = now;
+  g.fails = bnoFails;
+  g.seq = wifiSeq++;
+  g.heading = wrap180(imu.heading);
+  g.roll = imu.roll;
+  g.pitch = imu.pitch;
+  g.gx = imu.gx;
+  g.gy = imu.gy;
+  g.gz = imu.gz;
+  g.ax = imu.ax;
+  g.ay = imu.ay;
+  g.az = imu.az;
+  g.mx = imu.mx;
+  g.my = imu.my;
+  g.mz = imu.mz;
+  g.qw = imu.qw;
+  g.qx = imu.qx;
+  g.qy = imu.qy;
+  g.qz = imu.qz;
+  g.lax = imu.lax;
+  g.lay = imu.lay;
+  g.laz = imu.laz;
+  g.gvx = imu.gvx;
+  g.gvy = imu.gvy;
+  g.gvz = imu.gvz;
+  g.temp = imu.temp;
+  g.consigne = (float)message.z;
+  g.cible = targetAngle;
+  g.vitesse = lastDesired;
+  g.yaw = lastYaw;
+  g.rot = lastRot;
+  g.calib = imu.calib;
+  uint8_t broadcast[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  esp_now_send(broadcast, (uint8_t *)&g, sizeof(g));
 }
 
-void loop()
+// Vitesse de lacet (°/s) dans le même sens que le cap Euler.
+// Le signe du gyro BNO est appris au premier vrai mouvement, puis le gyro
+// remplace la dérivée du cap (propre, sans les pics des marches de consigne).
+static float yawRate(float dt)
 {
-  if (transfer.available())
+  float fromHeading = 0;
+  static float lastHeading = 0;
+  static bool headingInit = false;
+  if (headingInit && dt > 0.001f)
+    fromHeading = wrap180(imu.heading - lastHeading) / dt;
+  lastHeading = imu.heading;
+  headingInit = true;
+
+  if (gyroSign == 0 && fabsf(fromHeading) > 12.0f && fabsf(imu.gz) > 12.0f)
+    gyroSign = (fromHeading * imu.gz >= 0.0f) ? 1 : -1;
+  if (gyroSign == 0) return fromHeading;
+  return gyroSign * imu.gz;
+}
+
+static int headingCorrection(float dt)
+{
+  if (!imu.motionOk || millis() - imu.tMotion > 80)
+  {
+    lastDesired = 0;
+    lastYaw = 0;
+    lastRot = 0;
+    rateI = 0;
+    return 0;
+  }
+
+  float yaw = yawRate(dt);
+  float desired = 0;
+
+  if (manualRotationActive)
+  {
+    desired = constrain(cmdRate, -MAX_RATE_DPS, MAX_RATE_DPS);
+  }
+  else if (absoluteMove || holding)
+  {
+    float err = wrap180(targetAngle - imu.heading);
+    if (fabsf(err) <= ANGLE_DEADBAND) err = 0;
+    desired = constrain(KP_DEG * err, -MAX_RATE_DPS, MAX_RATE_DPS);
+    if (absoluteMove && fabsf(err) < ANGLE_DEADBAND && fabsf(yaw) < 4.0f)
+    {
+      absoluteMove = false;
+      holding = true;
+    }
+  }
+  else if (fabsf(yaw) < 8.0f)
+  {
+    holding = true;
+    targetAngle = wrap180(imu.heading);
+    desired = 0;
+  }
+
+  if (fabsf(desired) < 1.0f) rateI = 0;
+  float rateErr = desired - yaw;
+  float r = KR * rateErr + KI * rateI;
+  if (fabsf(desired) >= 1.0f && fabsf(r) < MAX_ROT)
+    rateI = constrain(rateI + rateErr * dt, -40.0f, 40.0f);
+  r = constrain(KR * rateErr + KI * rateI, -(float)MAX_ROT, (float)MAX_ROT);
+
+  lastDesired = desired;
+  lastYaw = yaw;
+  lastRot = ROT_SIGN * r;
+
+#ifdef DEBUG_SERIAL
+  static uint32_t lastDbg = 0;
+  if (millis() - lastDbg >= 50)
+  {
+    lastDbg = millis();
+    Serial.printf(">t:%lu\n>consigne:%.2f\n>mesure:%.2f\n>reponse:%.0f\n>gyro:%.2f\n>vitesse:%.2f\n",
+                  millis(), (float)message.z, wrap180(imu.heading), lastRot, yaw, desired);
+  }
+#endif
+  return (int)lastRot;
+}
+
+static void onCommandPacket()
+{
+  float zBefore = lastCmdAngle;
+  bool first = !hasCommand;
+  while (transfer.available())
   {
     lastPacketTime = millis();
     uint16_t recSize = 0;
-    recSize = transfer.rxObj(message, recSize);
-
+    transfer.rxObj(message, recSize);
     cmdX = map(message.x, 0, 1023, -MAX_SPEED, MAX_SPEED);
     cmdY = map(message.y, 0, 1023, -MAX_SPEED, MAX_SPEED);
-
     if (abs(cmdX) <= DEAD_ZONE) cmdX = 0;
     if (abs(cmdY) <= DEAD_ZONE) cmdY = 0;
   }
 
-  // Watchdog : arrêt moteurs si perte de communication
+  bool rotationActive = abs(message.rotation) > ROT_DEAD_ZONE;
+  if (rotationActive)
+  {
+    if (!manualRotationActive)
+    {
+      absoluteMove = false;
+      holding = false;
+      rateI = 0;
+    }
+    float magnitude = (float)(abs(message.rotation) - ROT_DEAD_ZONE) *
+                      MAX_RATE_DPS / (512 - ROT_DEAD_ZONE);
+    cmdRate = message.rotation > 0 ? magnitude : -magnitude;
+    manualRotationActive = true;
+  }
+  else
+  {
+    cmdRate = 0;
+    if (manualRotationActive)
+    {
+      if (!absoluteMove && imu.motionOk && millis() - imu.tMotion <= 80)
+      {
+        targetAngle = wrap180(imu.heading);
+        holding = true;
+      }
+      rateI = 0;
+      manualRotationActive = false;
+    }
+  }
+
+  float dz = wrap180((float)message.z - zBefore);
+  if (!first && !rotationActive && fabsf(dz) > JUMP_DEG)
+  {
+    absoluteMove = true;
+    holding = false;
+    targetAngle = wrap180((float)message.z);
+    cmdRate = 0;
+    rateI = 0;
+  }
+  lastCmdAngle = (float)message.z;
+  hasCommand = true;
+}
+
+void loop()
+{
+  bnoPoll();
+  if (!bnoWaiting && bnoOk) bnoRequest();
+
+  if (!bnoOk && millis() - bnoReinitMs > 500)
+  {
+    bnoReinitMs = millis();
+    if (!bnoWaiting && writeReg(REG_OPR_MODE, MODE_IMU, 15))
+    {
+      bnoOk = true;
+      bnoFails = 0;
+    }
+  }
+
+  if (transfer.available()) onCommandPacket();
+
   if (millis() - lastPacketTime > WATCHDOG_TIMEOUT)
   {
+    if (!linkDown)
+    {
+      linkDown = true;
+      cmdRate = 0;
+      rateI = 0;
+      absoluteMove = false;
+      holding = false;
+      manualRotationActive = false;
+      lastRot = 0;
+    }
     move(0, 0, 0);
     digitalWrite(LED_BUILTIN, LOW);
   }
-  else if (millis() - lastCtrlTime >= CTRL_PERIOD)
+  else
   {
-    lastCtrlTime = millis();
-    move(-cmdX, -cmdY, headingCorrection(message.z));
+    if (linkDown)
+    {
+      linkDown = false;
+      absoluteMove = false;
+      holding = false;
+      manualRotationActive = false;
+      cmdRate = 0;
+      rateI = 0;
+      lastCmdAngle = (float)message.z;
+      hasCommand = true;
+    }
+    if (millis() - lastCtrlTime >= CTRL_PERIOD)
+    {
+      float dt = (lastCtrlTime == 0) ? (CTRL_PERIOD / 1000.0f) : (millis() - lastCtrlTime) / 1000.0f;
+      if (dt > 0.05f) dt = 0.02f;
+      lastCtrlTime = millis();
+      move(-cmdX, -cmdY, headingCorrection(dt));
+    }
   }
+
+  sendGyroWifi();
 }
