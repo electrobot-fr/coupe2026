@@ -107,6 +107,20 @@ struct ImuData {
   bool extOk;
 } imu;
 
+static void orientTranslation(int &x, int &y)
+{
+  if (!bnoOk || !imu.motionOk || millis() - imu.tMotion > 80)
+    return;
+
+  // Le cap est positif quand le robot tourne vers la droite.
+  float angle = imu.heading * 0.01745329252f;
+  float c = cosf(angle);
+  float s = sinf(angle);
+  int fieldX = x, fieldY = y;
+  x = lroundf(fieldX * c - fieldY * s);
+  y = lroundf(fieldX * s + fieldY * c);
+}
+
 static bool bnoWaiting = false;
 static uint8_t bnoExpect = 0;
 static uint8_t bnoGot = 0;
@@ -262,7 +276,7 @@ void move(int A, int B, int R)
     setStepperTarget(stepper4,  v4);
 }
 
-static void onReglage(const esp_now_recv_info_t *info, const uint8_t *data, int len);
+static void onReglage(const uint8_t *mac, const uint8_t *data, int len);
 
 void setup()
 {
@@ -411,7 +425,7 @@ struct __attribute__((packed)) CibleWifi {
 static volatile bool cibleRecue = false;
 static volatile float cibleWifi = 0;
 
-static void onReglage(const esp_now_recv_info_t *info, const uint8_t *data, int len)
+static void onReglage(const uint8_t *mac, const uint8_t *data, int len)
 {
   if (len == sizeof(CibleWifi))
   {
@@ -665,7 +679,9 @@ void loop()
       float dt = (lastCtrlTime == 0) ? (CTRL_PERIOD / 1000.0f) : (millis() - lastCtrlTime) / 1000.0f;
       if (dt > 0.05f) dt = 0.02f;
       lastCtrlTime = millis();
-      move(-cmdX, -cmdY, headingCorrection(dt));
+      int driveX = -cmdX, driveY = -cmdY;
+      orientTranslation(driveX, driveY);
+      move(driveX, driveY, headingCorrection(dt));
     }
   }
 

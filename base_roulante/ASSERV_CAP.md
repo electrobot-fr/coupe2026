@@ -30,7 +30,8 @@ Notes de travail sur l'asservissement en cap de la base roulante avec le BNO055 
 - Boucle à 50 Hz (`CTRL_PERIOD` = 20 ms) avec une boucle PI sur la vitesse de lacet mesurée par le gyroscope Z du BNO055. Le signe du gyro est calé sur les variations du cap Euler.
 - `message.rotation` commande directement la vitesse de rotation. Au relâchement, la base capture son cap actuel et le maintient pour freiner sans dérive.
 - Les changements de `message.z` supérieurs à 30° correspondent aux commandes de cap par bouton et sont suivis comme des consignes absolues.
-- Le maintien du cap et les consignes absolues convertissent l'erreur d'angle en vitesse demandée. X/Y restent pilotés directement par le joystick, dans le repère du robot.
+- Le maintien du cap et les consignes absolues convertissent l'erreur d'angle en vitesse demandée. X/Y sont transformés selon le cap mesuré pour rester dans le repère du terrain : à 180°, les deux axes du joystick sont inversés.
+- Si le BNO055 n'est pas disponible ou si sa mesure a plus de 80 ms, X/Y restent pilotés directement dans le repère du robot.
 - La lecture UART du BNO est non bloquante. Si la dernière mesure a plus de 80 ms, la correction de rotation est désactivée.
 - Le watchdog (200 ms sans paquet) arrête les moteurs et suspend l'asservissement.
 
@@ -107,7 +108,6 @@ Pour régler le comportement sur le robot, comparer les champs `vitesse` (vitess
 
 ## Améliorations du comportement et du pilotage
 
-- **Pilotage dans le repère du terrain** : on fait tourner (X, Y) du joystick du cap mesuré. « Avant » reste alors toujours le même côté du terrain, quelle que soit l'orientation du robot.
 - **Recalage au premier paquet** : aujourd'hui, si la base ou la télécommande redémarre seule, le robot pivote brutalement vers l'ancien 0. La base peut aligner la consigne sur son cap actuel quand la liaison revient.
 - **Bouton « zéro cap »** sur la télécommande : il remet la consigne et le cap à 0, par exemple pour se caler contre une bordure. Il faut un champ dans le `STRUCT`, ou une case libre de `compteur[]`.
 - **Limiter l'avance de la consigne** côté base : au-delà de 180° d'avance sur le robot, celui-ci repart dans l'autre sens. Plafonner la vitesse de la consigne suivie évite ce cas.

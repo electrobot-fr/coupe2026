@@ -25,6 +25,33 @@ uint16_t lastCompteur[32] = {0};
 unsigned long lastReceived = 0;
 const unsigned long TIMEOUT_MS = 500;
 bool ledState = false;
+bool safeStateActive = false;
+
+static const uint16_t BRAS_2CM[4] = {450, 450, 460, 480};
+
+static void setSafeState()
+{
+  // Vannes fermees, pompes coupees, tapis arretes.
+  for (size_t i = 0; i < 4; i++)
+  {
+    pwm1.setPWM(i, 0, 0);
+    lastCompteur[i] = 0;
+    pwm1.setPWM(4 + i, 0, 0);
+    lastCompteur[4 + i] = 0;
+    pwm1.setPWM(12 + i, 0, 0);
+    lastCompteur[12 + i] = 0;
+
+    pwm1.setPWM(8 + i, 0, BRAS_2CM[i]);
+    lastCompteur[8 + i] = BRAS_2CM[i];
+  }
+
+  // Les sorties non utilisees sont coupees elles aussi.
+  for (size_t i = 0; i < 16; i++)
+  {
+    pwm2.setPin(i, 0);
+    lastCompteur[16 + i] = 0;
+  }
+}
 
 void setup()
 {
@@ -46,6 +73,8 @@ void setup()
 
   pwm2.setOscillatorFrequency(27000000);
   pwm2.setPWMFreq(SERVO_FREQ);
+
+  setSafeState();
 }
 
 void loop()
@@ -53,6 +82,7 @@ void loop()
   if (transfer.available())
   {
     lastReceived = millis();
+    safeStateActive = false;
     ledState = !ledState;
     digitalWrite(LED_BUILTIN, ledState ? HIGH : LOW);
 
@@ -80,5 +110,10 @@ void loop()
   if (millis() - lastReceived > TIMEOUT_MS)
   {
     digitalWrite(LED_BUILTIN, LOW);
+    if (!safeStateActive)
+    {
+      setSafeState();
+      safeStateActive = true;
+    }
   }
 }
